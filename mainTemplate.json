@@ -1,0 +1,843 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "metadata": {
+    "comment": "Toolbelt Connect stamp for the Azure Marketplace solution template (C290). The source of mainTemplate.json: build_template.py fills in setup.sh, infra/sql/migrate.sql and grants.sql, and release.json. It builds the default stamp of infra/stamp (no Front Door, no private network, storage mode api) without a GitHub workflow; infra/stamp with deploy.yml stays the route for every other stamp."
+  },
+  "parameters": {
+    "location": {
+      "type": "string",
+      "defaultValue": "[resourceGroup().location]",
+      "metadata": {
+        "description": "Region of the stamp; the resource group's by default."
+      }
+    },
+    "stampName": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 12,
+      "metadata": {
+        "description": "Short stamp name: 3 to 12 lower-case letters and digits, used in every resource name."
+      }
+    },
+    "apiAudience": {
+      "type": "string",
+      "minLength": 36,
+      "maxLength": 36,
+      "metadata": {
+        "description": "The API app registration's Application (client) ID (C203)."
+      }
+    },
+    "consoleClientId": {
+      "type": "string",
+      "minLength": 36,
+      "maxLength": 36,
+      "metadata": {
+        "description": "The console app registration's Application (client) ID."
+      }
+    },
+    "apiScope": {
+      "type": "string",
+      "minLength": 1,
+      "metadata": {
+        "description": "<application ID URI>/access_as_user of the API app registration (C203)."
+      }
+    },
+    "consoleAllowList": {
+      "type": "array",
+      "minLength": 1,
+      "metadata": {
+        "description": "Networks the console may be used from (C6): addresses or CIDR ranges."
+      }
+    },
+    "sqlAdminGroupName": {
+      "type": "string",
+      "minLength": 1,
+      "metadata": {
+        "description": "Display name of the Entra group that administers the SQL server."
+      }
+    },
+    "sqlAdminGroupObjectId": {
+      "type": "string",
+      "minLength": 36,
+      "maxLength": 36,
+      "metadata": {
+        "description": "Object ID of that group."
+      }
+    },
+    "sqlSku": {
+      "type": "string",
+      "defaultValue": "serverless",
+      "allowedValues": [
+        "serverless",
+        "S0",
+        "S1",
+        "S2"
+      ],
+      "metadata": {
+        "description": "Database tier (C189)."
+      }
+    },
+    "recordingRetentionDays": {
+      "type": "int",
+      "defaultValue": 14,
+      "minValue": 1,
+      "maxValue": 365,
+      "metadata": {
+        "description": "Days a remote-control recording is kept (C131, C194)."
+      }
+    },
+    "recordAttendedSessions": {
+      "type": "bool",
+      "defaultValue": true,
+      "metadata": {
+        "description": "Record attended remote-control sessions too (C131)."
+      }
+    },
+    "connectVersion": {
+      "type": "string",
+      "defaultValue": "0.1.20",
+      "metadata": {
+        "description": "Set by build_template.py from release.json; not shown to the customer."
+      }
+    },
+    "connectImage": {
+      "type": "string",
+      "defaultValue": "ghcr.io/soulbit-nl/toolbelt-connect@sha256:0b8d31103405af11b687d1657d8183595ed8f5eac629519147fe12629e99de43",
+      "metadata": {
+        "description": "Set by build_template.py from release.json; not shown to the customer."
+      }
+    },
+    "setupRun": {
+      "type": "string",
+      "defaultValue": "[utcNow()]",
+      "metadata": {
+        "description": "Makes the setup step run on every deployment, so an upgrade applies new migrations."
+      }
+    }
+  },
+  "variables": {
+    "suffix": "[uniqueString(resourceGroup().id)]",
+    "tags": {
+      "product": "SoulBit Toolbelt Connect",
+      "stamp": "[parameters('stampName')]"
+    },
+    "names": {
+      "workspace": "[format('log-tbc-{0}', parameters('stampName'))]",
+      "apiIdentity": "[format('id-tbc-{0}-api', parameters('stampName'))]",
+      "signerIdentity": "[format('id-tbc-{0}-signer', parameters('stampName'))]",
+      "setupIdentity": "[format('id-tbc-{0}-setup', parameters('stampName'))]",
+      "keyVault": "[take(format('kv-tbc-{0}-{1}', parameters('stampName'), variables('suffix')), 24)]",
+      "storage": "[take(format('sttbc{0}{1}', parameters('stampName'), variables('suffix')), 24)]",
+      "sqlServer": "[format('sql-tbc-{0}-{1}', parameters('stampName'), variables('suffix'))]",
+      "sqlDatabase": "[format('sqldb-tbc-{0}', parameters('stampName'))]",
+      "registry": "[take(format('crtbc{0}{1}', parameters('stampName'), variables('suffix')), 50)]",
+      "environment": "[format('cae-tbc-{0}', parameters('stampName'))]",
+      "app": "[format('ca-tbc-{0}', parameters('stampName'))]",
+      "setup": "[format('setup-tbc-{0}', parameters('stampName'))]"
+    },
+    "roles": {
+      "keyVaultCryptoUser": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '12338af0-0e69-4776-bea7-57ae8d297424')]",
+      "storageBlobDataContributor": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'ba92f5b4-2d11-453d-a403-e96b0029c9fe')]",
+      "acrPull": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '7f951dda-4ed3-4680-a7ca-43fe172d538d')]",
+      "contributor": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'b24988ac-6180-42a0-ab88-20f7382dd24c')]"
+    },
+    "appPort": 8080,
+    "sqlServerless": "[equals(parameters('sqlSku'), 'serverless')]",
+    "sqlSkuObject": "[if(variables('sqlServerless'), createObject('name', 'GP_S_Gen5', 'tier', 'GeneralPurpose', 'family', 'Gen5', 'capacity', 1), createObject('name', parameters('sqlSku'), 'tier', 'Standard'))]",
+    "sqlDatabaseProperties": "[if(variables('sqlServerless'), createObject('autoPauseDelay', 60, 'minCapacity', json('0.5'), 'maxSizeBytes', 34359738368, 'requestedBackupStorageRedundancy', 'Local', 'zoneRedundant', false()), createObject('maxSizeBytes', 268435456000, 'requestedBackupStorageRedundancy', 'Local', 'zoneRedundant', false()))]",
+    "copy": [
+      {
+        "name": "allowListEnv",
+        "count": "[length(parameters('consoleAllowList'))]",
+        "input": {
+          "name": "[format('Stamp__ConsoleAllowList__{0}', copyIndex('allowListEnv'))]",
+          "value": "[string(parameters('consoleAllowList')[copyIndex('allowListEnv')])]"
+        }
+      }
+    ]
+  },
+  "resources": [
+    {
+      "type": "Microsoft.OperationalInsights/workspaces",
+      "apiVersion": "2023-09-01",
+      "name": "[variables('names').workspace]",
+      "location": "[parameters('location')]",
+      "tags": "[variables('tags')]",
+      "properties": {
+        "sku": {
+          "name": "PerGB2018"
+        },
+        "retentionInDays": 365,
+        "features": {
+          "enableLogAccessUsingOnlyResourcePermissions": true
+        }
+      }
+    },
+    {
+      "type": "Microsoft.ManagedIdentity/userAssignedIdentities",
+      "apiVersion": "2023-01-31",
+      "name": "[variables('names').apiIdentity]",
+      "location": "[parameters('location')]",
+      "tags": "[variables('tags')]"
+    },
+    {
+      "type": "Microsoft.ManagedIdentity/userAssignedIdentities",
+      "apiVersion": "2023-01-31",
+      "name": "[variables('names').signerIdentity]",
+      "location": "[parameters('location')]",
+      "tags": "[variables('tags')]"
+    },
+    {
+      "type": "Microsoft.ManagedIdentity/userAssignedIdentities",
+      "apiVersion": "2023-01-31",
+      "name": "[variables('names').setupIdentity]",
+      "location": "[parameters('location')]",
+      "tags": "[variables('tags')]"
+    },
+    {
+      "type": "Microsoft.KeyVault/vaults",
+      "apiVersion": "2023-07-01",
+      "name": "[variables('names').keyVault]",
+      "location": "[parameters('location')]",
+      "tags": "[variables('tags')]",
+      "properties": {
+        "tenantId": "[subscription().tenantId]",
+        "sku": {
+          "family": "A",
+          "name": "premium"
+        },
+        "enableRbacAuthorization": true,
+        "softDeleteRetentionInDays": 90,
+        "enablePurgeProtection": true,
+        "publicNetworkAccess": "Enabled",
+        "networkAcls": {
+          "bypass": "AzureServices",
+          "defaultAction": "Allow"
+        }
+      }
+    },
+    {
+      "copy": {
+        "name": "keys",
+        "count": 2
+      },
+      "type": "Microsoft.KeyVault/vaults/keys",
+      "apiVersion": "2023-07-01",
+      "name": "[format('{0}/{1}', variables('names').keyVault, createArray('command-signing', 'stamp-ca')[copyIndex()])]",
+      "dependsOn": [
+        "[resourceId('Microsoft.KeyVault/vaults', variables('names').keyVault)]"
+      ],
+      "properties": {
+        "kty": "EC-HSM",
+        "curveName": "P-256",
+        "keyOps": [
+          "sign",
+          "verify"
+        ],
+        "attributes": {
+          "enabled": true,
+          "exportable": false
+        }
+      }
+    },
+    {
+      "type": "Microsoft.Authorization/roleAssignments",
+      "apiVersion": "2022-04-01",
+      "scope": "[format('Microsoft.KeyVault/vaults/{0}/keys/{1}', variables('names').keyVault, 'command-signing')]",
+      "name": "[guid(resourceId('Microsoft.KeyVault/vaults/keys', variables('names').keyVault, 'command-signing'), variables('names').signerIdentity, variables('roles').keyVaultCryptoUser)]",
+      "dependsOn": [
+        "[resourceId('Microsoft.KeyVault/vaults/keys', variables('names').keyVault, 'command-signing')]",
+        "[resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('names').signerIdentity)]"
+      ],
+      "properties": {
+        "roleDefinitionId": "[variables('roles').keyVaultCryptoUser]",
+        "principalId": "[reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('names').signerIdentity), '2023-01-31').principalId]",
+        "principalType": "ServicePrincipal"
+      }
+    },
+    {
+      "type": "Microsoft.Authorization/roleAssignments",
+      "apiVersion": "2022-04-01",
+      "scope": "[format('Microsoft.KeyVault/vaults/{0}/keys/{1}', variables('names').keyVault, 'stamp-ca')]",
+      "name": "[guid(resourceId('Microsoft.KeyVault/vaults/keys', variables('names').keyVault, 'stamp-ca'), variables('names').apiIdentity, variables('roles').keyVaultCryptoUser)]",
+      "dependsOn": [
+        "[resourceId('Microsoft.KeyVault/vaults/keys', variables('names').keyVault, 'stamp-ca')]",
+        "[resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('names').apiIdentity)]"
+      ],
+      "properties": {
+        "roleDefinitionId": "[variables('roles').keyVaultCryptoUser]",
+        "principalId": "[reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('names').apiIdentity), '2023-01-31').principalId]",
+        "principalType": "ServicePrincipal"
+      }
+    },
+    {
+      "type": "Microsoft.Insights/diagnosticSettings",
+      "apiVersion": "2021-05-01-preview",
+      "scope": "[format('Microsoft.KeyVault/vaults/{0}', variables('names').keyVault)]",
+      "name": "to-log-analytics",
+      "dependsOn": [
+        "[resourceId('Microsoft.KeyVault/vaults', variables('names').keyVault)]",
+        "[resourceId('Microsoft.OperationalInsights/workspaces', variables('names').workspace)]"
+      ],
+      "properties": {
+        "workspaceId": "[resourceId('Microsoft.OperationalInsights/workspaces', variables('names').workspace)]",
+        "logs": [
+          {
+            "categoryGroup": "audit",
+            "enabled": true
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.Storage/storageAccounts",
+      "apiVersion": "2023-05-01",
+      "name": "[variables('names').storage]",
+      "location": "[parameters('location')]",
+      "tags": "[variables('tags')]",
+      "kind": "StorageV2",
+      "sku": {
+        "name": "Standard_LRS"
+      },
+      "properties": {
+        "accessTier": "Hot",
+        "allowBlobPublicAccess": false,
+        "allowSharedKeyAccess": false,
+        "allowCrossTenantReplication": false,
+        "defaultToOAuthAuthentication": true,
+        "minimumTlsVersion": "TLS1_2",
+        "supportsHttpsTrafficOnly": true,
+        "publicNetworkAccess": "Enabled",
+        "networkAcls": {
+          "defaultAction": "Allow",
+          "bypass": "AzureServices"
+        }
+      }
+    },
+    {
+      "type": "Microsoft.Storage/storageAccounts/blobServices",
+      "apiVersion": "2023-05-01",
+      "name": "[format('{0}/default', variables('names').storage)]",
+      "dependsOn": [
+        "[resourceId('Microsoft.Storage/storageAccounts', variables('names').storage)]"
+      ],
+      "properties": {
+        "deleteRetentionPolicy": {
+          "enabled": true,
+          "days": 7
+        },
+        "containerDeleteRetentionPolicy": {
+          "enabled": true,
+          "days": 7
+        }
+      }
+    },
+    {
+      "copy": {
+        "name": "containers",
+        "count": 3
+      },
+      "type": "Microsoft.Storage/storageAccounts/blobServices/containers",
+      "apiVersion": "2023-05-01",
+      "name": "[format('{0}/default/{1}', variables('names').storage, createArray('packages', 'transfers', 'recordings')[copyIndex()])]",
+      "dependsOn": [
+        "[resourceId('Microsoft.Storage/storageAccounts/blobServices', variables('names').storage, 'default')]"
+      ],
+      "properties": {
+        "publicAccess": "None"
+      }
+    },
+    {
+      "type": "Microsoft.Storage/storageAccounts/managementPolicies",
+      "apiVersion": "2023-05-01",
+      "name": "[format('{0}/default', variables('names').storage)]",
+      "dependsOn": [
+        "[resourceId('Microsoft.Storage/storageAccounts', variables('names').storage)]"
+      ],
+      "properties": {
+        "policy": {
+          "rules": [
+            {
+              "name": "delete-after-retention",
+              "enabled": true,
+              "type": "Lifecycle",
+              "definition": {
+                "filters": {
+                  "blobTypes": [
+                    "blockBlob"
+                  ],
+                  "prefixMatch": [
+                    "packages/",
+                    "transfers/"
+                  ]
+                },
+                "actions": {
+                  "baseBlob": {
+                    "delete": {
+                      "daysAfterCreationGreaterThan": 14
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "name": "delete-recordings-after-retention",
+              "enabled": true,
+              "type": "Lifecycle",
+              "definition": {
+                "filters": {
+                  "blobTypes": [
+                    "blockBlob"
+                  ],
+                  "prefixMatch": [
+                    "recordings/"
+                  ]
+                },
+                "actions": {
+                  "baseBlob": {
+                    "delete": {
+                      "daysAfterCreationGreaterThan": "[add(parameters('recordingRetentionDays'), 1)]"
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "type": "Microsoft.Authorization/roleAssignments",
+      "apiVersion": "2022-04-01",
+      "scope": "[format('Microsoft.Storage/storageAccounts/{0}', variables('names').storage)]",
+      "name": "[guid(resourceId('Microsoft.Storage/storageAccounts', variables('names').storage), variables('names').apiIdentity, variables('roles').storageBlobDataContributor)]",
+      "dependsOn": [
+        "[resourceId('Microsoft.Storage/storageAccounts', variables('names').storage)]",
+        "[resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('names').apiIdentity)]"
+      ],
+      "properties": {
+        "roleDefinitionId": "[variables('roles').storageBlobDataContributor]",
+        "principalId": "[reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('names').apiIdentity), '2023-01-31').principalId]",
+        "principalType": "ServicePrincipal"
+      }
+    },
+    {
+      "type": "Microsoft.Insights/diagnosticSettings",
+      "apiVersion": "2021-05-01-preview",
+      "scope": "[format('Microsoft.Storage/storageAccounts/{0}/blobServices/default', variables('names').storage)]",
+      "name": "to-log-analytics",
+      "dependsOn": [
+        "[resourceId('Microsoft.Storage/storageAccounts/blobServices', variables('names').storage, 'default')]",
+        "[resourceId('Microsoft.OperationalInsights/workspaces', variables('names').workspace)]"
+      ],
+      "properties": {
+        "workspaceId": "[resourceId('Microsoft.OperationalInsights/workspaces', variables('names').workspace)]",
+        "logs": [
+          {
+            "categoryGroup": "audit",
+            "enabled": true
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.Sql/servers",
+      "apiVersion": "2021-11-01",
+      "name": "[variables('names').sqlServer]",
+      "location": "[parameters('location')]",
+      "tags": "[variables('tags')]",
+      "properties": {
+        "version": "12.0",
+        "minimalTlsVersion": "1.2",
+        "publicNetworkAccess": "Enabled",
+        "administrators": {
+          "administratorType": "ActiveDirectory",
+          "principalType": "Group",
+          "login": "[parameters('sqlAdminGroupName')]",
+          "sid": "[parameters('sqlAdminGroupObjectId')]",
+          "tenantId": "[subscription().tenantId]",
+          "azureADOnlyAuthentication": true
+        }
+      }
+    },
+    {
+      "type": "Microsoft.Sql/servers/firewallRules",
+      "apiVersion": "2021-11-01",
+      "name": "[format('{0}/AllowAzureServices', variables('names').sqlServer)]",
+      "dependsOn": [
+        "[resourceId('Microsoft.Sql/servers', variables('names').sqlServer)]"
+      ],
+      "properties": {
+        "startIpAddress": "0.0.0.0",
+        "endIpAddress": "0.0.0.0"
+      }
+    },
+    {
+      "type": "Microsoft.Sql/servers/databases",
+      "apiVersion": "2021-11-01",
+      "name": "[format('{0}/{1}', variables('names').sqlServer, variables('names').sqlDatabase)]",
+      "location": "[parameters('location')]",
+      "tags": "[variables('tags')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.Sql/servers', variables('names').sqlServer)]"
+      ],
+      "sku": "[variables('sqlSkuObject')]",
+      "properties": "[variables('sqlDatabaseProperties')]"
+    },
+    {
+      "type": "Microsoft.Sql/servers/extendedAuditingSettings",
+      "apiVersion": "2021-11-01",
+      "name": "[format('{0}/default', variables('names').sqlServer)]",
+      "dependsOn": [
+        "[resourceId('Microsoft.Sql/servers', variables('names').sqlServer)]"
+      ],
+      "properties": {
+        "state": "Enabled",
+        "isAzureMonitorTargetEnabled": true
+      }
+    },
+    {
+      "type": "Microsoft.Insights/diagnosticSettings",
+      "apiVersion": "2021-05-01-preview",
+      "scope": "[format('Microsoft.Sql/servers/{0}/databases/master', variables('names').sqlServer)]",
+      "name": "to-log-analytics",
+      "dependsOn": [
+        "[resourceId('Microsoft.Sql/servers/extendedAuditingSettings', variables('names').sqlServer, 'default')]",
+        "[resourceId('Microsoft.OperationalInsights/workspaces', variables('names').workspace)]"
+      ],
+      "properties": {
+        "workspaceId": "[resourceId('Microsoft.OperationalInsights/workspaces', variables('names').workspace)]",
+        "logs": [
+          {
+            "category": "SQLSecurityAuditEvents",
+            "enabled": true
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.ContainerRegistry/registries",
+      "apiVersion": "2023-07-01",
+      "name": "[variables('names').registry]",
+      "location": "[parameters('location')]",
+      "tags": "[variables('tags')]",
+      "sku": {
+        "name": "Basic"
+      },
+      "properties": {
+        "adminUserEnabled": false,
+        "publicNetworkAccess": "Enabled"
+      }
+    },
+    {
+      "type": "Microsoft.Authorization/roleAssignments",
+      "apiVersion": "2022-04-01",
+      "scope": "[format('Microsoft.ContainerRegistry/registries/{0}', variables('names').registry)]",
+      "name": "[guid(resourceId('Microsoft.ContainerRegistry/registries', variables('names').registry), variables('names').apiIdentity, variables('roles').acrPull)]",
+      "dependsOn": [
+        "[resourceId('Microsoft.ContainerRegistry/registries', variables('names').registry)]",
+        "[resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('names').apiIdentity)]"
+      ],
+      "properties": {
+        "roleDefinitionId": "[variables('roles').acrPull]",
+        "principalId": "[reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('names').apiIdentity), '2023-01-31').principalId]",
+        "principalType": "ServicePrincipal"
+      }
+    },
+    {
+      "type": "Microsoft.Authorization/roleAssignments",
+      "apiVersion": "2022-04-01",
+      "scope": "[format('Microsoft.ContainerRegistry/registries/{0}', variables('names').registry)]",
+      "name": "[guid(resourceId('Microsoft.ContainerRegistry/registries', variables('names').registry), variables('names').setupIdentity, variables('roles').contributor)]",
+      "dependsOn": [
+        "[resourceId('Microsoft.ContainerRegistry/registries', variables('names').registry)]",
+        "[resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('names').setupIdentity)]"
+      ],
+      "properties": {
+        "description": "The setup step imports the release image into this registry (C290); nothing else.",
+        "roleDefinitionId": "[variables('roles').contributor]",
+        "principalId": "[reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('names').setupIdentity), '2023-01-31').principalId]",
+        "principalType": "ServicePrincipal"
+      }
+    },
+    {
+      "type": "Microsoft.Authorization/roleAssignments",
+      "apiVersion": "2022-04-01",
+      "scope": "[format('Microsoft.Sql/servers/{0}', variables('names').sqlServer)]",
+      "name": "[guid(resourceId('Microsoft.Sql/servers', variables('names').sqlServer), variables('names').setupIdentity, variables('roles').contributor)]",
+      "dependsOn": [
+        "[resourceId('Microsoft.Sql/servers', variables('names').sqlServer)]",
+        "[resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('names').setupIdentity)]"
+      ],
+      "properties": {
+        "description": "The setup step makes itself the Entra administrator for its own run and always gives it back to the organization's group (C290); nothing else.",
+        "roleDefinitionId": "[variables('roles').contributor]",
+        "principalId": "[reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('names').setupIdentity), '2023-01-31').principalId]",
+        "principalType": "ServicePrincipal"
+      }
+    },
+    {
+      "type": "Microsoft.Resources/deploymentScripts",
+      "apiVersion": "2023-08-01",
+      "name": "[variables('names').setup]",
+      "location": "[parameters('location')]",
+      "tags": "[variables('tags')]",
+      "kind": "AzureCLI",
+      "identity": {
+        "type": "UserAssigned",
+        "userAssignedIdentities": {
+          "[format('{0}', resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('names').setupIdentity))]": {}
+        }
+      },
+      "dependsOn": [
+        "[extensionResourceId(resourceId('Microsoft.Sql/servers', variables('names').sqlServer), 'Microsoft.Authorization/roleAssignments', guid(resourceId('Microsoft.Sql/servers', variables('names').sqlServer), variables('names').setupIdentity, variables('roles').contributor))]",
+        "[resourceId('Microsoft.Sql/servers/databases', variables('names').sqlServer, variables('names').sqlDatabase)]",
+        "[resourceId('Microsoft.Sql/servers/firewallRules', variables('names').sqlServer, 'AllowAzureServices')]",
+        "[extensionResourceId(resourceId('Microsoft.ContainerRegistry/registries', variables('names').registry), 'Microsoft.Authorization/roleAssignments', guid(resourceId('Microsoft.ContainerRegistry/registries', variables('names').registry), variables('names').setupIdentity, variables('roles').contributor))]"
+      ],
+      "properties": {
+        "azCliVersion": "2.67.0",
+        "forceUpdateTag": "[parameters('setupRun')]",
+        "timeout": "PT30M",
+        "retentionInterval": "PT1H",
+        "cleanupPreference": "Always",
+        "environmentVariables": [
+          {
+            "name": "RESOURCE_GROUP",
+            "value": "[resourceGroup().name]"
+          },
+          {
+            "name": "SQL_SERVER_NAME",
+            "value": "[variables('names').sqlServer]"
+          },
+          {
+            "name": "SETUP_IDENTITY",
+            "value": "[variables('names').setupIdentity]"
+          },
+          {
+            "name": "SETUP_PRINCIPAL_ID",
+            "value": "[reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('names').setupIdentity), '2023-01-31').principalId]"
+          },
+          {
+            "name": "ADMIN_GROUP_NAME",
+            "value": "[parameters('sqlAdminGroupName')]"
+          },
+          {
+            "name": "ADMIN_GROUP_ID",
+            "value": "[parameters('sqlAdminGroupObjectId')]"
+          },
+          {
+            "name": "SQL_SERVER",
+            "value": "[reference(resourceId('Microsoft.Sql/servers', variables('names').sqlServer), '2021-11-01').fullyQualifiedDomainName]"
+          },
+          {
+            "name": "SQL_DATABASE",
+            "value": "[variables('names').sqlDatabase]"
+          },
+          {
+            "name": "API_IDENTITY",
+            "value": "[variables('names').apiIdentity]"
+          },
+          {
+            "name": "API_IDENTITY_CLIENT_ID",
+            "value": "[reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('names').apiIdentity), '2023-01-31').clientId]"
+          },
+          {
+            "name": "REGISTRY",
+            "value": "[variables('names').registry]"
+          },
+          {
+            "name": "CONNECT_VERSION",
+            "value": "[parameters('connectVersion')]"
+          },
+          {
+            "name": "CONNECT_IMAGE",
+            "value": "[parameters('connectImage')]"
+          },
+          {
+            "name": "MIGRATE_SQL",
+            "value": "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"
+          },
+          {
+            "name": "GRANTS_SQL",
+            "value": "H4sIAAAAAAAC/41WbW/bNhD+7l9xKAZYxhRjzV4bL8NUi0m0OpIrK33BMAS0RNtEJFKl5Ljer98dafklTYv5gy2L5D13zz13x7MzCHnL57wRsG6EAa4KMHK5ahvQC2hXAoJp1G+g4oovRQGyEKqV7Ra88fm5D+PzV/T1w/lg2Ds7g3StYL61xwpRl3oLG20eFqXeAG/s69nbCSDOozBolKnWcOBFJZVs8LHVxge+aNGPSi7xvxg2n0ofNrJd0WmCwBd5VcAjN5LPS9FAUMto51TMKwEewSh6OgmAojvjTSOX6iiMAQVMZo+sjEuJD1EBnkQWcvsPotC3xjJhDF9oU4Fet/W6BV7L+87avduM/x0dmUOHnCswgheW3Y2RrQCBDCBRFIIP4nMu6hbt8xZka7drVW4PZ6RC7xFrXciWDBuRa1M0F3A3DYOM2T0hmzB81AoC2pa6LcAN5UJJUfjQaBuDNQPItyxB4o66Fqo4I0TrdWQ9UBp/VlwthT3T5CtRcVrvArNyweM5etkipe+j7AZmUWidyT5OGVwC84HsXKXJLbAPGUvjYALTNHkXhSwlCaFwLk6Xyfx+R8UfxFPdQKn1A+yTvK6RHbiVudGNXrRwbXi9QsmsZL4CJQRR0J3s8kQYVlOhRCZRdVtIkWphUPTGWYBamEqiXLRqfBuSZaHlVY1iOvJmhcJWAo0JM4QrPM67WiGUfbnYGJAcJOxEVeDtXUe745RROu9mGLsRC2GEylEfLzpuX/gQ/Ls2lg4y39XuYOTccy4VGklz+RP5A+LtM3+AzXWFmxZGVwdJY7JIllTBmPjCVbSoBbcyvbA85hqpcLVdkamFVIXLkNVDV6nQUG46NTgdWZ9WUi1H+PIkF5iEnYjWCrNwMGAz7HH0a3PwfQBL0ToaLaZBb3gu0N/ejGUQJ+PkLs4giUe9kI0nQcrgT2uo2Tb29xLi/nfek74x6I9cvAs0ippRW+vrrigdnxyu7zCkuUC2BFUqeo0cW4W16D8xMjyANtL2qblU3Gy9l78MEHkczDLPfj3xoes6gz4EM+RBfloLx9FCCjOglye2BkfRic/YPsnZw47ffiY0b4ZNYZwBeWKrDCkYFjvR3NdGqlzWvGzg/Q1DQzt2LFvH9rHngkLbmEfjVfwzrvWiqyPcaIa0I/V3kwkEcXi08vsflofea3YdxT3AD+XIWqQ0hGkydXLvw/fw9i7JWBzcMs+5gK/i/ggTQ+fYBzYGj04ORgdDe6BLi+5WpmmEAoj76U4ZbiCdzDmcDfxId50ahwjG4vCZ8ND414I4rtqvhnHoj5d20ziJ37E08/a8/vjTwLdc+fDSHfH3bfRZDsjP66TXCybYOSFNJgyK+T2FaWwzgyAM4ZbdvsbVv7/U+z+jZ07a4fQ/ThJuyOKPuwHkd9MniSF5/RdK7uKimOvhySTKkm8Yw9KLNViTOMGQnAzdognx8lecEN1/XDoMI5BVjUWD3diK3Icoxgzg73NDkQCOZi7NjF1f5F+gtjRg+Ibj7YWK/5RUsnpK1lI+Cr+7RzgMrF38Ptw/YIGzFmVm2yO2WxwT5+evhnaOpuxd8oahFiv9aIcdQQq1dc2ZH3RrV7iLhBuM3ACC0YRySNikmtxIvEiUAgehxZLtCIPAOUKeUM+iRqZs73rSlIf72wpqviwJ5Wu3gAs6vtJlQYchDCdgNF1j9nNHb47z5Man05q9GwRvGJlP3scsnd1EU2qe290lZdjb8dElAxU1G9+w28AqynWx52Vk02hhfItxBPDEyLeU+B+yJ57AEgsAAA=="
+          }
+        ],
+        "scriptContent": "#!/bin/bash\n# The Marketplace template's one setup step (C290), run by Azure as a deployment script with the stamp's setup identity.\n# It makes that identity the SQL server's Entra administrator for this run only, and gives the server back to the\n# organization's group on every way out (the trap below), also when a later step fails. In between it does what\n# deploy.yml does after Terraform: the database schema and grants (migrate.sql, grants.sql, C124, C202), then the\n# release image into the stamp's own registry. build_template.py puts this file and both SQL files (gzip, base64)\n# into mainTemplate.json.\nset -euo pipefail\n\nif [ -z \"${CONNECT_IMAGE}\" ] || [ -z \"${CONNECT_VERSION}\" ]; then\n  echo \"This template version names no Toolbelt Connect release image (infra/marketplace/release.json).\" >&2\n  exit 1\nfi\n\n# A new role assignment can take a few minutes to reach Azure Resource Manager: try for up to five minutes.\nset_admin() {\n  local name=\"$1\" id=\"$2\" try\n  for try in $(seq 1 20); do\n    if az sql server ad-admin create -g \"${RESOURCE_GROUP}\" -s \"${SQL_SERVER_NAME}\" --display-name \"$name\" \\\n      --object-id \"$id\" -o none; then\n      return 0\n    fi\n    sleep 15\n  done\n  return 1\n}\n\nrestore_admin() {\n  local status=$?\n  if ! set_admin \"${ADMIN_GROUP_NAME}\" \"${ADMIN_GROUP_ID}\"; then\n    echo \"Could not give the SQL server back to ${ADMIN_GROUP_NAME}: set it as the Entra administrator by hand.\" >&2\n    status=1\n  fi\n  exit \"$status\"\n}\n\nset_admin \"${SETUP_IDENTITY}\" \"${SETUP_PRINCIPAL_ID}\"\ntrap restore_admin EXIT\n\nwork=$(mktemp -d)\ncd \"$work\"\n\n# sqlcmd v1.10.0, checksum pinned as in deploy.yml; the azure-cli image has Python, which unpacks the archive.\ncurl -fsSL -o sqlcmd.tar.bz2 https://github.com/microsoft/go-sqlcmd/releases/download/v1.10.0/sqlcmd-linux-amd64.tar.bz2\necho \"92516d98c63d99b0994de5b61350c91f6915f9b76f139a59039fbcb225c2e987  sqlcmd.tar.bz2\" | sha256sum -c -\npython3 -c \"import tarfile; t = tarfile.open('sqlcmd.tar.bz2'); t.extractall('.', filter='data') if hasattr(tarfile, 'data_filter') else t.extractall('.')\"\n\npython3 - <<'PY'\nimport base64, gzip, os\nfor var, name in ((\"MIGRATE_SQL\", \"migrate.sql\"), (\"GRANTS_SQL\", \"grants.sql\")):\n    with open(name, \"wb\") as f:\n        f.write(gzip.decompress(base64.b64decode(os.environ[var])))\nPY\n\n# The SQL server allows Azure services (the stamp's firewall rule), which covers this script's container.\nexport SQLCMDSERVER=\"${SQL_SERVER}\" SQLCMDDBNAME=\"${SQL_DATABASE}\"\n./sqlcmd --authentication-method ActiveDirectoryAzCli -b -i migrate.sql\n./sqlcmd --authentication-method ActiveDirectoryAzCli -b -v ApiIdentityName=\"${API_IDENTITY}\" \\\n  -v ApiIdentityClientId=\"${API_IDENTITY_CLIENT_ID}\" -i grants.sql\n\n# The image by its digest, into the stamp's registry under the release's version; the app pulls it from there.\naz acr import --name \"${REGISTRY}\" --source \"${CONNECT_IMAGE}\" --image \"toolbelt-connect:${CONNECT_VERSION}\" --force -o none\n\nprintf '{\"image\":\"%s\"}' \"toolbelt-connect:${CONNECT_VERSION}\" > \"${AZ_SCRIPTS_OUTPUT_PATH}\"\n"
+      }
+    },
+    {
+      "type": "Microsoft.Resources/deployments",
+      "apiVersion": "2022-09-01",
+      "name": "[format('{0}-sql-admin-group', parameters('stampName'))]",
+      "dependsOn": [
+        "[resourceId('Microsoft.Resources/deploymentScripts', variables('names').setup)]"
+      ],
+      "properties": {
+        "mode": "Incremental",
+        "expressionEvaluationOptions": {
+          "scope": "inner"
+        },
+        "parameters": {
+          "server": {
+            "value": "[variables('names').sqlServer]"
+          },
+          "login": {
+            "value": "[parameters('sqlAdminGroupName')]"
+          },
+          "sid": {
+            "value": "[parameters('sqlAdminGroupObjectId')]"
+          },
+          "tenantId": {
+            "value": "[subscription().tenantId]"
+          }
+        },
+        "template": {
+          "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+          "contentVersion": "1.0.0.0",
+          "parameters": {
+            "server": {
+              "type": "string"
+            },
+            "login": {
+              "type": "string"
+            },
+            "sid": {
+              "type": "string"
+            },
+            "tenantId": {
+              "type": "string"
+            }
+          },
+          "resources": [
+            {
+              "type": "Microsoft.Sql/servers/administrators",
+              "apiVersion": "2021-11-01",
+              "name": "[format('{0}/ActiveDirectory', parameters('server'))]",
+              "properties": {
+                "administratorType": "ActiveDirectory",
+                "login": "[parameters('login')]",
+                "sid": "[parameters('sid')]",
+                "tenantId": "[parameters('tenantId')]"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "type": "Microsoft.App/managedEnvironments",
+      "apiVersion": "2024-03-01",
+      "name": "[variables('names').environment]",
+      "location": "[parameters('location')]",
+      "tags": "[variables('tags')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.OperationalInsights/workspaces', variables('names').workspace)]"
+      ],
+      "properties": {
+        "appLogsConfiguration": {
+          "destination": "log-analytics",
+          "logAnalyticsConfiguration": {
+            "customerId": "[reference(resourceId('Microsoft.OperationalInsights/workspaces', variables('names').workspace), '2023-09-01').customerId]",
+            "sharedKey": "[listKeys(resourceId('Microsoft.OperationalInsights/workspaces', variables('names').workspace), '2023-09-01').primarySharedKey]"
+          }
+        }
+      }
+    },
+    {
+      "type": "Microsoft.App/containerApps",
+      "apiVersion": "2024-03-01",
+      "name": "[variables('names').app]",
+      "location": "[parameters('location')]",
+      "tags": "[variables('tags')]",
+      "identity": {
+        "type": "UserAssigned",
+        "userAssignedIdentities": {
+          "[format('{0}', resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('names').apiIdentity))]": {},
+          "[format('{0}', resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('names').signerIdentity))]": {}
+        }
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.App/managedEnvironments', variables('names').environment)]",
+        "[resourceId('Microsoft.Resources/deploymentScripts', variables('names').setup)]",
+        "[resourceId('Microsoft.Resources/deployments', format('{0}-sql-admin-group', parameters('stampName')))]",
+        "[extensionResourceId(resourceId('Microsoft.ContainerRegistry/registries', variables('names').registry), 'Microsoft.Authorization/roleAssignments', guid(resourceId('Microsoft.ContainerRegistry/registries', variables('names').registry), variables('names').apiIdentity, variables('roles').acrPull))]",
+        "[extensionResourceId(resourceId('Microsoft.Storage/storageAccounts', variables('names').storage), 'Microsoft.Authorization/roleAssignments', guid(resourceId('Microsoft.Storage/storageAccounts', variables('names').storage), variables('names').apiIdentity, variables('roles').storageBlobDataContributor))]",
+        "[extensionResourceId(resourceId('Microsoft.KeyVault/vaults/keys', variables('names').keyVault, 'stamp-ca'), 'Microsoft.Authorization/roleAssignments', guid(resourceId('Microsoft.KeyVault/vaults/keys', variables('names').keyVault, 'stamp-ca'), variables('names').apiIdentity, variables('roles').keyVaultCryptoUser))]",
+        "[extensionResourceId(resourceId('Microsoft.KeyVault/vaults/keys', variables('names').keyVault, 'command-signing'), 'Microsoft.Authorization/roleAssignments', guid(resourceId('Microsoft.KeyVault/vaults/keys', variables('names').keyVault, 'command-signing'), variables('names').signerIdentity, variables('roles').keyVaultCryptoUser))]",
+        "containers"
+      ],
+      "properties": {
+        "managedEnvironmentId": "[resourceId('Microsoft.App/managedEnvironments', variables('names').environment)]",
+        "configuration": {
+          "activeRevisionsMode": "Single",
+          "ingress": {
+            "external": true,
+            "targetPort": "[variables('appPort')]",
+            "transport": "auto",
+            "allowInsecure": false,
+            "clientCertificateMode": "accept",
+            "traffic": [
+              {
+                "latestRevision": true,
+                "weight": 100
+              }
+            ]
+          },
+          "registries": [
+            {
+              "server": "[reference(resourceId('Microsoft.ContainerRegistry/registries', variables('names').registry), '2023-07-01').loginServer]",
+              "identity": "[resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('names').apiIdentity)]"
+            }
+          ]
+        },
+        "template": {
+          "scale": {
+            "minReplicas": 1,
+            "maxReplicas": 1
+          },
+          "containers": [
+            {
+              "name": "connect",
+              "image": "[format('{0}/{1}', reference(resourceId('Microsoft.ContainerRegistry/registries', variables('names').registry), '2023-07-01').loginServer, reference(resourceId('Microsoft.Resources/deploymentScripts', variables('names').setup), '2023-08-01').outputs.image)]",
+              "resources": {
+                "cpu": "[json('0.5')]",
+                "memory": "1Gi"
+              },
+              "env": "[concat(createArray(createObject('name', 'ASPNETCORE_ENVIRONMENT', 'value', 'Production'), createObject('name', 'ASPNETCORE_HTTP_PORTS', 'value', string(variables('appPort'))), createObject('name', 'Stamp__Name', 'value', parameters('stampName')), createObject('name', 'Stamp__Hosting', 'value', 'ContainerApps'), createObject('name', 'Entra__TenantId', 'value', subscription().tenantId), createObject('name', 'Entra__Audience', 'value', parameters('apiAudience')), createObject('name', 'Entra__ConsoleClientId', 'value', parameters('consoleClientId')), createObject('name', 'Entra__ApiScope', 'value', parameters('apiScope')), createObject('name', 'Database__Provider', 'value', 'SqlServer'), createObject('name', 'ConnectionStrings__Connect', 'value', format('Server=tcp:{0},1433;Database={1};Authentication=Active Directory Managed Identity;User Id={2};Encrypt=True;TrustServerCertificate=False', reference(resourceId('Microsoft.Sql/servers', variables('names').sqlServer), '2021-11-01').fullyQualifiedDomainName, variables('names').sqlDatabase, reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('names').apiIdentity), '2023-01-31').clientId)), createObject('name', 'KeyVault__Uri', 'value', reference(resourceId('Microsoft.KeyVault/vaults', variables('names').keyVault), '2023-07-01').vaultUri), createObject('name', 'Storage__BlobEndpoint', 'value', reference(resourceId('Microsoft.Storage/storageAccounts', variables('names').storage), '2023-05-01').primaryEndpoints.blob), createObject('name', 'Storage__Mode', 'value', 'api'), createObject('name', 'RemoteControl__RecordingRetentionDays', 'value', string(parameters('recordingRetentionDays'))), createObject('name', 'RemoteControl__RecordAttended', 'value', if(parameters('recordAttendedSessions'), 'true', 'false')), createObject('name', 'Identities__ApiClientId', 'value', reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('names').apiIdentity), '2023-01-31').clientId), createObject('name', 'Identities__SignerClientId', 'value', reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('names').signerIdentity), '2023-01-31').clientId), createObject('name', 'Licence__ServiceUrl', 'value', ''), createObject('name', 'Licence__Enforce', 'value', 'true'), createObject('name', 'Location__SignIns', 'value', 'false'), createObject('name', 'Location__EntraNamedLocations', 'value', 'false'), createObject('name', 'WindowsUpdateRings__Enabled', 'value', 'false')), variables('allowListEnv'))]",
+              "probes": [
+                {
+                  "type": "Liveness",
+                  "httpGet": {
+                    "path": "/health",
+                    "port": "[variables('appPort')]"
+                  },
+                  "periodSeconds": 30
+                },
+                {
+                  "type": "Readiness",
+                  "httpGet": {
+                    "path": "/health/ready",
+                    "port": "[variables('appPort')]"
+                  },
+                  "periodSeconds": 30
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "outputs": {
+    "consoleUrl": {
+      "type": "string",
+      "value": "[format('https://{0}/', reference(resourceId('Microsoft.App/containerApps', variables('names').app), '2024-03-01').configuration.ingress.fqdn)]"
+    },
+    "setupIdentity": {
+      "type": "string",
+      "value": "[variables('names').setupIdentity]"
+    }
+  }
+}

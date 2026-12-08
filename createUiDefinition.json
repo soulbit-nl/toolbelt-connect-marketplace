@@ -1,0 +1,162 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/0.1.2-preview/CreateUIDefinition.MultiVm.json#",
+  "handler": "Microsoft.Azure.CreateUIDef",
+  "version": "0.1.2-preview",
+  "parameters": {
+    "config": {
+      "basics": {
+        "description": "SoulBit Toolbelt Connect runs in your own Azure subscription: a console for your service desk and a relay for your devices. Nothing is sent to SoulBit. Before you start, create the two app registrations and the SQL administrator group described in the installation guide.",
+        "location": {
+          "label": "Region",
+          "allowedValues": [ "westeurope", "northeurope", "swedencentral", "germanywestcentral", "francecentral", "uksouth" ]
+        }
+      }
+    },
+    "basics": [
+      {
+        "name": "stampName",
+        "type": "Microsoft.Common.TextBox",
+        "label": "Stamp name",
+        "placeholder": "soulbit",
+        "toolTip": "A short name for this installation, used in every resource name.",
+        "constraints": {
+          "required": true,
+          "regex": "^[a-z0-9]{3,12}$",
+          "validationMessage": "3 to 12 lower-case letters and digits."
+        }
+      }
+    ],
+    "steps": [
+      {
+        "name": "signIn",
+        "label": "Sign-in",
+        "elements": [
+          {
+            "name": "guide",
+            "type": "Microsoft.Common.InfoBox",
+            "options": {
+              "style": "Info",
+              "text": "Toolbelt Connect signs your technicians in with Microsoft Entra ID. Create the API and console app registrations first, as the installation guide describes, and enter their IDs here."
+            }
+          },
+          {
+            "name": "apiAudience",
+            "type": "Microsoft.Common.TextBox",
+            "label": "API app registration: Application (client) ID",
+            "constraints": {
+              "required": true,
+              "regex": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+              "validationMessage": "A GUID: the Application (client) ID, not the application ID URI."
+            }
+          },
+          {
+            "name": "apiScope",
+            "type": "Microsoft.Common.TextBox",
+            "label": "API scope",
+            "placeholder": "api://soulbit-toolbelt-connect/access_as_user",
+            "constraints": {
+              "required": true,
+              "regex": "^\\S+/access_as_user$",
+              "validationMessage": "The application ID URI followed by /access_as_user."
+            }
+          },
+          {
+            "name": "consoleClientId",
+            "type": "Microsoft.Common.TextBox",
+            "label": "Console app registration: Application (client) ID",
+            "constraints": {
+              "required": true,
+              "regex": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+              "validationMessage": "A GUID."
+            }
+          }
+        ]
+      },
+      {
+        "name": "access",
+        "label": "Access",
+        "elements": [
+          {
+            "name": "allowList",
+            "type": "Microsoft.Common.TextBox",
+            "label": "Networks that may use the console",
+            "placeholder": "203.0.113.0/24, 198.51.100.7",
+            "toolTip": "Addresses or CIDR ranges, separated by commas. Devices connect from anywhere; only the console is limited.",
+            "constraints": {
+              "required": true,
+              "regex": "^\\s*[0-9a-fA-F:.]+(/[0-9]{1,3})?\\s*(,\\s*[0-9a-fA-F:.]+(/[0-9]{1,3})?\\s*)*$",
+              "validationMessage": "Addresses or CIDR ranges, separated by commas."
+            }
+          },
+          {
+            "name": "sqlAdminGroupName",
+            "type": "Microsoft.Common.TextBox",
+            "label": "SQL administrator group: name",
+            "toolTip": "The Entra group that administers the database server.",
+            "constraints": { "required": true }
+          },
+          {
+            "name": "sqlAdminGroupObjectId",
+            "type": "Microsoft.Common.TextBox",
+            "label": "SQL administrator group: object ID",
+            "constraints": {
+              "required": true,
+              "regex": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+              "validationMessage": "A GUID."
+            }
+          }
+        ]
+      },
+      {
+        "name": "options",
+        "label": "Options",
+        "elements": [
+          {
+            "name": "sqlSku",
+            "type": "Microsoft.Common.DropDown",
+            "label": "Database tier",
+            "defaultValue": "Serverless",
+            "toolTip": "Serverless pauses when nobody uses it; the Standard tiers cost a fixed amount a month.",
+            "constraints": {
+              "allowedValues": [
+                { "label": "Serverless", "value": "serverless" },
+                { "label": "Standard S0", "value": "S0" },
+                { "label": "Standard S1", "value": "S1" },
+                { "label": "Standard S2", "value": "S2" }
+              ],
+              "required": true
+            }
+          },
+          {
+            "name": "recordingRetentionDays",
+            "type": "Microsoft.Common.Slider",
+            "label": "Days a remote-control recording is kept",
+            "min": 1,
+            "max": 365,
+            "defaultValue": 14,
+            "showStepMarkers": false
+          },
+          {
+            "name": "recordAttendedSessions",
+            "type": "Microsoft.Common.CheckBox",
+            "label": "Also record attended remote-control sessions",
+            "defaultValue": true
+          }
+        ]
+      }
+    ],
+    "outputs": {
+      "location": "[location()]",
+      "stampName": "[basics('stampName')]",
+      "apiAudience": "[steps('signIn').apiAudience]",
+      "apiScope": "[steps('signIn').apiScope]",
+      "consoleClientId": "[steps('signIn').consoleClientId]",
+      "consoleAllowList": "[split(replace(steps('access').allowList, ' ', ''), ',')]",
+      "sqlAdminGroupName": "[steps('access').sqlAdminGroupName]",
+      "sqlAdminGroupObjectId": "[steps('access').sqlAdminGroupObjectId]",
+      "sqlSku": "[steps('options').sqlSku]",
+      "recordingRetentionDays": "[steps('options').recordingRetentionDays]",
+      "recordAttendedSessions": "[steps('options').recordAttendedSessions]"
+    }
+  }
+}
