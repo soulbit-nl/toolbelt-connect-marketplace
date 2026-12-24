@@ -67,15 +67,22 @@
     },
     "sqlSku": {
       "type": "string",
-      "defaultValue": "serverless",
+      "defaultValue": "S1",
       "allowedValues": [
-        "serverless",
         "S0",
         "S1",
-        "S2"
+        "S2",
+        "serverless"
       ],
       "metadata": {
-        "description": "Database tier (C189)."
+        "description": "Database tier (C189). S1 by default, unlike infra/stamp (C383)."
+      }
+    },
+    "sqlLocation": {
+      "type": "string",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Region of the SQL server and its database (C214); empty means the stamp's region. Only for a subscription that may not create SQL servers there. Not to be changed on an existing stamp."
       }
     },
     "recordingRetentionDays": {
@@ -94,16 +101,23 @@
         "description": "Record attended remote-control sessions too (C131)."
       }
     },
+    "aiAssistant": {
+      "type": "bool",
+      "defaultValue": false,
+      "metadata": {
+        "description": "Turn on the read-only MCP server for the organization's own AI assistant or Copilot agent (C302) and the console's AI chat panel on the organization's own model (C306)."
+      }
+    },
     "connectVersion": {
       "type": "string",
-      "defaultValue": "0.1.20",
+      "defaultValue": "0.89.1",
       "metadata": {
         "description": "Set by build_template.py from release.json; not shown to the customer."
       }
     },
     "connectImage": {
       "type": "string",
-      "defaultValue": "ghcr.io/soulbit-nl/toolbelt-connect@sha256:a97d8df58015b7466ae5613246ee5f211258652fe56fad7ea1b62888eb958478",
+      "defaultValue": "ghcr.io/soulbit-nl/toolbelt-connect@sha256:9774f7bcb121bb9fa5c2200985f675487df940364f06c9acba390003d153fe4e",
       "metadata": {
         "description": "Set by build_template.py from release.json; not shown to the customer."
       }
@@ -140,9 +154,11 @@
       "keyVaultCryptoUser": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '12338af0-0e69-4776-bea7-57ae8d297424')]",
       "storageBlobDataContributor": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'ba92f5b4-2d11-453d-a403-e96b0029c9fe')]",
       "acrPull": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '7f951dda-4ed3-4680-a7ca-43fe172d538d')]",
-      "contributor": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'b24988ac-6180-42a0-ab88-20f7382dd24c')]"
+      "contributor": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'b24988ac-6180-42a0-ab88-20f7382dd24c')]",
+      "keyVaultSecretsOfficer": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'b86a8fe4-44ce-4948-aee5-eccb2c155cd7')]"
     },
     "appPort": 8080,
+    "sqlLocation": "[if(empty(parameters('sqlLocation')), parameters('location'), parameters('sqlLocation'))]",
     "sqlServerless": "[equals(parameters('sqlSku'), 'serverless')]",
     "sqlSkuObject": "[if(variables('sqlServerless'), createObject('name', 'GP_S_Gen5', 'tier', 'GeneralPurpose', 'family', 'Gen5', 'capacity', 1), createObject('name', parameters('sqlSku'), 'tier', 'Standard'))]",
     "sqlDatabaseProperties": "[if(variables('sqlServerless'), createObject('autoPauseDelay', 60, 'minCapacity', json('0.5'), 'maxSizeBytes', 34359738368, 'requestedBackupStorageRedundancy', 'Local', 'zoneRedundant', false()), createObject('maxSizeBytes', 268435456000, 'requestedBackupStorageRedundancy', 'Local', 'zoneRedundant', false()))]",
@@ -208,6 +224,7 @@
           "name": "premium"
         },
         "enableRbacAuthorization": true,
+        "enableSoftDelete": true,
         "softDeleteRetentionInDays": 90,
         "enablePurgeProtection": true,
         "publicNetworkAccess": "Enabled",
@@ -267,6 +284,36 @@
       ],
       "properties": {
         "roleDefinitionId": "[variables('roles').keyVaultCryptoUser]",
+        "principalId": "[reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('names').apiIdentity), '2023-01-31').principalId]",
+        "principalType": "ServicePrincipal"
+      }
+    },
+    {
+      "condition": "[parameters('aiAssistant')]",
+      "type": "Microsoft.KeyVault/vaults/secrets",
+      "apiVersion": "2023-07-01",
+      "name": "[format('{0}/{1}', variables('names').keyVault, 'ai-provider-key')]",
+      "dependsOn": [
+        "[resourceId('Microsoft.KeyVault/vaults', variables('names').keyVault)]"
+      ],
+      "properties": {
+        "value": "not-set",
+        "contentType": "AI provider key placeholder"
+      }
+    },
+    {
+      "condition": "[parameters('aiAssistant')]",
+      "type": "Microsoft.Authorization/roleAssignments",
+      "apiVersion": "2022-04-01",
+      "scope": "[format('Microsoft.KeyVault/vaults/{0}/secrets/{1}', variables('names').keyVault, 'ai-provider-key')]",
+      "name": "[guid(resourceId('Microsoft.KeyVault/vaults/secrets', variables('names').keyVault, 'ai-provider-key'), variables('names').apiIdentity, variables('roles').keyVaultSecretsOfficer)]",
+      "dependsOn": [
+        "[resourceId('Microsoft.KeyVault/vaults/secrets', variables('names').keyVault, 'ai-provider-key')]",
+        "[resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('names').apiIdentity)]"
+      ],
+      "properties": {
+        "description": "The API writes and reads the organization's AI key in this one secret (C306); nothing else in the vault.",
+        "roleDefinitionId": "[variables('roles').keyVaultSecretsOfficer]",
         "principalId": "[reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('names').apiIdentity), '2023-01-31').principalId]",
         "principalType": "ServicePrincipal"
       }
@@ -445,7 +492,7 @@
       "type": "Microsoft.Sql/servers",
       "apiVersion": "2021-11-01",
       "name": "[variables('names').sqlServer]",
-      "location": "[parameters('location')]",
+      "location": "[variables('sqlLocation')]",
       "tags": "[variables('tags')]",
       "properties": {
         "version": "12.0",
@@ -477,7 +524,7 @@
       "type": "Microsoft.Sql/servers/databases",
       "apiVersion": "2021-11-01",
       "name": "[format('{0}/{1}', variables('names').sqlServer, variables('names').sqlDatabase)]",
-      "location": "[parameters('location')]",
+      "location": "[variables('sqlLocation')]",
       "tags": "[variables('tags')]",
       "dependsOn": [
         "[resourceId('Microsoft.Sql/servers', variables('names').sqlServer)]"
@@ -657,7 +704,7 @@
           },
           {
             "name": "MIGRATE_SQL",
-            "value": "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"
+            "value": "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"
           },
           {
             "name": "GRANTS_SQL",
@@ -805,7 +852,7 @@
                 "cpu": "[json('0.5')]",
                 "memory": "1Gi"
               },
-              "env": "[concat(createArray(createObject('name', 'ASPNETCORE_ENVIRONMENT', 'value', 'Production'), createObject('name', 'ASPNETCORE_HTTP_PORTS', 'value', string(variables('appPort'))), createObject('name', 'Stamp__Name', 'value', parameters('stampName')), createObject('name', 'Stamp__Hosting', 'value', 'ContainerApps'), createObject('name', 'Entra__TenantId', 'value', subscription().tenantId), createObject('name', 'Entra__Audience', 'value', parameters('apiAudience')), createObject('name', 'Entra__ConsoleClientId', 'value', parameters('consoleClientId')), createObject('name', 'Entra__ApiScope', 'value', parameters('apiScope')), createObject('name', 'Database__Provider', 'value', 'SqlServer'), createObject('name', 'ConnectionStrings__Connect', 'value', format('Server=tcp:{0},1433;Database={1};Authentication=Active Directory Managed Identity;User Id={2};Encrypt=True;TrustServerCertificate=False', reference(resourceId('Microsoft.Sql/servers', variables('names').sqlServer), '2021-11-01').fullyQualifiedDomainName, variables('names').sqlDatabase, reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('names').apiIdentity), '2023-01-31').clientId)), createObject('name', 'KeyVault__Uri', 'value', reference(resourceId('Microsoft.KeyVault/vaults', variables('names').keyVault), '2023-07-01').vaultUri), createObject('name', 'Storage__BlobEndpoint', 'value', reference(resourceId('Microsoft.Storage/storageAccounts', variables('names').storage), '2023-05-01').primaryEndpoints.blob), createObject('name', 'Storage__Mode', 'value', 'api'), createObject('name', 'RemoteControl__RecordingRetentionDays', 'value', string(parameters('recordingRetentionDays'))), createObject('name', 'RemoteControl__RecordAttended', 'value', if(parameters('recordAttendedSessions'), 'true', 'false')), createObject('name', 'Identities__ApiClientId', 'value', reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('names').apiIdentity), '2023-01-31').clientId), createObject('name', 'Identities__SignerClientId', 'value', reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('names').signerIdentity), '2023-01-31').clientId), createObject('name', 'Licence__ServiceUrl', 'value', ''), createObject('name', 'Licence__Enforce', 'value', 'true'), createObject('name', 'Location__SignIns', 'value', 'false'), createObject('name', 'Location__EntraNamedLocations', 'value', 'false'), createObject('name', 'WindowsUpdateRings__Enabled', 'value', 'false')), variables('allowListEnv'))]",
+              "env": "[concat(createArray(createObject('name', 'ASPNETCORE_ENVIRONMENT', 'value', 'Production'), createObject('name', 'ASPNETCORE_HTTP_PORTS', 'value', string(variables('appPort'))), createObject('name', 'Stamp__Name', 'value', parameters('stampName')), createObject('name', 'Stamp__Hosting', 'value', 'ContainerApps'), createObject('name', 'Entra__TenantId', 'value', subscription().tenantId), createObject('name', 'Entra__Audience', 'value', parameters('apiAudience')), createObject('name', 'Entra__ConsoleClientId', 'value', parameters('consoleClientId')), createObject('name', 'Entra__ApiScope', 'value', parameters('apiScope')), createObject('name', 'Database__Provider', 'value', 'SqlServer'), createObject('name', 'ConnectionStrings__Connect', 'value', format('Server=tcp:{0},1433;Database={1};Authentication=Active Directory Managed Identity;User Id={2};Encrypt=True;TrustServerCertificate=False', reference(resourceId('Microsoft.Sql/servers', variables('names').sqlServer), '2021-11-01').fullyQualifiedDomainName, variables('names').sqlDatabase, reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('names').apiIdentity), '2023-01-31').clientId)), createObject('name', 'KeyVault__Uri', 'value', reference(resourceId('Microsoft.KeyVault/vaults', variables('names').keyVault), '2023-07-01').vaultUri), createObject('name', 'Storage__BlobEndpoint', 'value', reference(resourceId('Microsoft.Storage/storageAccounts', variables('names').storage), '2023-05-01').primaryEndpoints.blob), createObject('name', 'Storage__Mode', 'value', 'api'), createObject('name', 'RemoteControl__RecordingRetentionDays', 'value', string(parameters('recordingRetentionDays'))), createObject('name', 'RemoteControl__RecordAttended', 'value', if(parameters('recordAttendedSessions'), 'true', 'false')), createObject('name', 'Identities__ApiClientId', 'value', reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('names').apiIdentity), '2023-01-31').clientId), createObject('name', 'Identities__SignerClientId', 'value', reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('names').signerIdentity), '2023-01-31').clientId), createObject('name', 'Licence__ServiceUrl', 'value', ''), createObject('name', 'Licence__Enforce', 'value', 'true'), createObject('name', 'Location__SignIns', 'value', 'false'), createObject('name', 'Location__EntraNamedLocations', 'value', 'false'), createObject('name', 'WindowsUpdateRings__Enabled', 'value', 'false'), createObject('name', 'Assistant__McpEnabled', 'value', if(parameters('aiAssistant'), 'true', 'false')), createObject('name', 'Assistant__ChatEnabled', 'value', if(parameters('aiAssistant'), 'true', 'false'))), variables('allowListEnv'))]",
               "probes": [
                 {
                   "type": "Liveness",

@@ -1,5 +1,5 @@
 {
   "comment": "The Toolbelt Connect release this template installs: the version and the container image by digest.",
-  "version": "0.1.20",
-  "image": "ghcr.io/soulbit-nl/toolbelt-connect@sha256:a97d8df58015b7466ae5613246ee5f211258652fe56fad7ea1b62888eb958478"
+  "version": "0.89.1",
+  "image": "ghcr.io/soulbit-nl/toolbelt-connect@sha256:9774f7bcb121bb9fa5c2200985f675487df940364f06c9acba390003d153fe4e"
 }
