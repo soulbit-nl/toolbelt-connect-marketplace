@@ -5,7 +5,7 @@
   "parameters": {
     "config": {
       "basics": {
-        "description": "SoulBit Toolbelt Connect runs in your own Azure subscription: a console for your service desk and a relay for your devices. Nothing is sent to SoulBit. Before you start, create the two app registrations and the SQL administrator group described in the installation guide.",
+        "description": "SoulBit Toolbelt Connect runs in your own Azure subscription: a console for your service desk and a relay for your devices. Nothing is sent to SoulBit. Before you start, run connect-setup.sh as the installation guide describes: it makes the app registrations and groups and prints the values asked for here.",
         "location": {
           "label": "Region",
           "allowedValues": [ "westeurope", "northeurope", "swedencentral", "germanywestcentral", "francecentral", "uksouth" ]
@@ -36,7 +36,7 @@
             "type": "Microsoft.Common.InfoBox",
             "options": {
               "style": "Info",
-              "text": "Toolbelt Connect signs your technicians in with Microsoft Entra ID. Create the API and console app registrations first, as the installation guide describes, and enter their IDs here."
+              "text": "Toolbelt Connect signs your technicians in with Microsoft Entra ID. Enter the values that connect-setup.sh prepare printed."
             }
           },
           {
@@ -53,7 +53,7 @@
             "name": "apiScope",
             "type": "Microsoft.Common.TextBox",
             "label": "API scope",
-            "placeholder": "api://soulbit-toolbelt-connect/access_as_user",
+            "placeholder": "api://11111111-2222-3333-4444-555555555555/access_as_user",
             "constraints": {
               "required": true,
               "regex": "^\\S+/access_as_user$",
@@ -115,16 +115,27 @@
             "name": "sqlSku",
             "type": "Microsoft.Common.DropDown",
             "label": "Database tier",
-            "defaultValue": "Serverless",
-            "toolTip": "Serverless pauses when nobody uses it; the Standard tiers cost a fixed amount a month.",
+            "defaultValue": "Standard S1",
+            "toolTip": "S1 is the usual start; choose S2 for a large number of devices. The Standard tiers cost a fixed amount a month and can be changed later. Serverless costs more in practice, because the regular Intune refresh keeps it awake.",
             "constraints": {
               "allowedValues": [
-                { "label": "Serverless", "value": "serverless" },
                 { "label": "Standard S0", "value": "S0" },
                 { "label": "Standard S1", "value": "S1" },
-                { "label": "Standard S2", "value": "S2" }
+                { "label": "Standard S2", "value": "S2" },
+                { "label": "Serverless", "value": "serverless" }
               ],
               "required": true
+            }
+          },
+          {
+            "name": "sqlLocation",
+            "type": "Microsoft.Common.TextBox",
+            "label": "Database region (usually empty)",
+            "toolTip": "Only when your subscription may not create SQL servers in the region you chose, which fails with ProvisioningDisabled: the name of another region for the database, for example swedencentral. The rest stays in the region you chose. Keep the same value when you update.",
+            "constraints": {
+              "required": false,
+              "regex": "^([a-z0-9]+)?$",
+              "validationMessage": "Empty, or a region name in lower case without spaces, such as swedencentral."
             }
           },
           {
@@ -141,6 +152,13 @@
             "type": "Microsoft.Common.CheckBox",
             "label": "Also record attended remote-control sessions",
             "defaultValue": true
+          },
+          {
+            "name": "aiAssistant",
+            "type": "Microsoft.Common.CheckBox",
+            "label": "Enable AI assistant / Copilot integration",
+            "defaultValue": false,
+            "toolTip": "Turns on a read-only MCP server at /mcp for your own AI assistant or Copilot agent, and the console's AI chat panel on your own model and key (stored in the stamp's Key Vault). Both read with the signed-in operator's sign-in and role and change nothing. Off by default."
           }
         ]
       }
@@ -155,8 +173,10 @@
       "sqlAdminGroupName": "[steps('access').sqlAdminGroupName]",
       "sqlAdminGroupObjectId": "[steps('access').sqlAdminGroupObjectId]",
       "sqlSku": "[steps('options').sqlSku]",
+      "sqlLocation": "[steps('options').sqlLocation]",
       "recordingRetentionDays": "[steps('options').recordingRetentionDays]",
-      "recordAttendedSessions": "[steps('options').recordAttendedSessions]"
+      "recordAttendedSessions": "[steps('options').recordAttendedSessions]",
+      "aiAssistant": "[steps('options').aiAssistant]"
     }
   }
 }
