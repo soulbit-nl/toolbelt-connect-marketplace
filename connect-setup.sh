@@ -3,13 +3,13 @@
 # Shell (Bash). INSTALL.md says when to run it. Two commands:
 #
 #   bash connect-setup.sh prepare --tenant <tenant-id> --subscription <name-or-id> --stamp <name>
-#     before the installation: registers the resource providers of the subscription, makes four groups and the two app
+#     before the installation: registers the resource providers of the subscription, makes five groups and the two app
 #     registrations (API and console), and prints the values the Azure portal asks for.
 #
 #   bash connect-setup.sh finish --tenant <tenant-id> --subscription <name-or-id> --stamp <name>
 #                                [--resource-group <name>] [--intune-details]
-#     after the installation: puts the console's real address in its app registration and gives the installation
-#     read access to Intune devices.
+#     after the installation: gives the installation read access to Intune devices and puts the console's real address
+#     in its app registration, so people can sign in.
 #
 # Repeatable: it looks everything up first, keeps what exists and adds only what is missing. It makes no password,
 # secret or certificate, gives nobody an Entra directory role, puts nobody in a group and sends nothing to SoulBit.
@@ -157,6 +157,8 @@ prepare() {
     operators=$(ensure_group Operators operators)
     admins=$(ensure_group Admins admins)
     sql=$(ensure_group "SQL admins" sql-admins)
+    # For the first devices (C390): connect-intune.ps1 gives it Toolbelt Connect.
+    ensure_group "Test devices" test-devices >/dev/null
 
     step "3. App registration of the API"
     local api api_object api_sp scope_id uri
@@ -299,29 +301,10 @@ finish() {
     local address="https://$host/"
     note "$address"
 
-    step "2. The console's address in its app registration"
-    console=$(find_app "$CONSOLE_NAME")
-    [ -n "$console" ] || fail "no app registration $CONSOLE_NAME; run prepare first."
-    console_object=$(az ad app show --id "$console" --query id -o tsv)
-    # The placeholder goes, an address you added yourself (a custom domain) stays.
-    local current uri wanted=()
-    current=$(az ad app show --id "$console" --query "spa.redirectUris" -o tsv)
-    while IFS= read -r uri; do
-        [[ -z "$uri" || "$uri" == "$PLACEHOLDER" || "$uri" == "$address" ]] && continue
-        [[ "$uri" != *[\"\\]* ]] || fail "the app registration $CONSOLE_NAME has a redirect address this script cannot keep; add $address by hand."
-        wanted+=("$uri")
-    done <<<"$current"
-    wanted+=("$address")
-    if [ "$(sort <<<"$current")" != "$(printf '%s\n' "${wanted[@]}" | sort)" ]; then
-        { printf '{ "spa": { "redirectUris": ['; printf '"%s"' "${wanted[0]}"; [ "${#wanted[@]}" -eq 1 ] || printf ', "%s"' "${wanted[@]:1}"; printf '] } }\n'; } > "$WORK/redirect.json"
-        graph_write patch "applications/$console_object" "$WORK/redirect.json"
-        note "set"
-    else
-        note "already set"
-    fi
-
-    step "3. Read access to Intune devices"
-    local identity graph_sp permission role found
+    # First, because the installation asks Microsoft Graph nothing until somebody signs in to the console, and nobody can
+    # before step 3. A permission that comes after its first question can take a day to work (C389).
+    step "2. Read access to Intune devices"
+    local identity graph_sp permission role found given=false
     identity=$(az identity show --resource-group "$RESOURCE_GROUP" --name "id-tbc-$STAMP-api" --query principalId -o tsv)
     # Microsoft Graph by its application ID, which is the same in every tenant; a name could be somebody else's app.
     graph_sp=$(az ad sp list --filter "appId eq '00000003-0000-0000-c000-000000000000'" --query "[0].id" -o tsv)
@@ -337,11 +320,40 @@ finish() {
         if [ -z "$found" ]; then
             printf '{ "principalId": "%s", "resourceId": "%s", "appRoleId": "%s" }\n' "$identity" "$graph_sp" "$role" > "$WORK/permission.json"
             graph_write post "servicePrincipals/$identity/appRoleAssignments" "$WORK/permission.json"
+            given=true
             note "$permission: given"
         else
             note "$permission: exists"
         fi
     done
+
+    step "3. The console's address in its app registration"
+    console=$(find_app "$CONSOLE_NAME")
+    [ -n "$console" ] || fail "no app registration $CONSOLE_NAME; run prepare first."
+    console_object=$(az ad app show --id "$console" --query id -o tsv)
+    # The placeholder goes, an address you added yourself (a custom domain) stays.
+    local current uri wanted=()
+    current=$(az ad app show --id "$console" --query "spa.redirectUris" -o tsv)
+    while IFS= read -r uri; do
+        [[ -z "$uri" || "$uri" == "$PLACEHOLDER" || "$uri" == "$address" ]] && continue
+        [[ "$uri" != *[\"\\]* ]] || fail "the app registration $CONSOLE_NAME has a redirect address this script cannot keep; add $address by hand."
+        wanted+=("$uri")
+    done <<<"$current"
+    wanted+=("$address")
+    if [ "$(sort <<<"$current")" != "$(printf '%s\n' "${wanted[@]}" | sort)" ]; then
+        { printf '{ "spa": { "redirectUris": ['; printf '"%s"' "${wanted[0]}"; [ "${#wanted[@]}" -eq 1 ] || printf ', "%s"' "${wanted[@]:1}"; printf '] } }\n'; } > "$WORK/redirect.json"
+        if [ "$given" = true ]; then
+            note "waiting two minutes, so the new permission works from the first sign-in on"
+            sleep 120
+        fi
+        graph_write patch "applications/$console_object" "$WORK/redirect.json"
+        note "set"
+    else
+        note "already set"
+        if [ "$given" = true ]; then
+            note "a permission given after the first sign-in can take up to a day to work: Azure keeps the access of the installation that long"
+        fi
+    fi
 
     finished=true
     step "Done. Open the console from one of the networks you allowed"
