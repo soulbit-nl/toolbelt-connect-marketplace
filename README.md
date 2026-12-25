@@ -4,9 +4,10 @@ This repository holds the Azure template that installs **SoulBit Toolbelt Connec
 Azure subscription: the service desk console, the API and the device hub, with their database,
 storage and keys. Everything runs in your subscription and your Entra tenant.
 
-**Start with the [installation guide](INSTALL.md)**: it prepares your tenant with one script, then uses the button below.
+**Start with the [installation guide](INSTALL.md)**: one script prepares your tenant, the button below installs Toolbelt Connect, and one
+command puts it on your first devices through Intune.
 
-The source code of Toolbelt Connect is not in this repository; it holds only the guide, its script, the
+The source code of Toolbelt Connect is not in this repository; it holds only the guide, its scripts, the
 template and the release it installs.
 
 [![Deploy to Azure](https://aka.ms/deploytoazurebutton)](https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fraw.githubusercontent.com%2Fsoulbit-nl%2Ftoolbelt-connect-marketplace%2Fmain%2FmainTemplate.json/createUIDefinitionUri/https%3A%2F%2Fraw.githubusercontent.com%2Fsoulbit-nl%2Ftoolbelt-connect-marketplace%2Fmain%2FcreateUiDefinition.json)
@@ -15,6 +16,8 @@ template and the release it installs.
 | --- | --- |
 | `INSTALL.md` | The installation guide, from preparing your tenant to the first device, updating and removing |
 | `connect-setup.sh` | The script the guide uses in Azure Cloud Shell, before and after the installation |
+| `connect-intune.ps1` | The script the guide uses for Intune: both apps, their settings and the first group |
+| `INTUNE-BY-HAND.md` | The same steps for who makes the apps and the settings in the Intune admin center |
 | `mainTemplate.json` | The ARM template: every resource of one installation |
 | `createUiDefinition.json` | The questions the Azure portal asks |
 | `release.json` | The Toolbelt Connect version and container image (by digest) the template installs |
@@ -37,7 +40,7 @@ The container image is `ghcr.io/soulbit-nl/toolbelt-connect`, pinned by digest i
 ## Before you deploy
 
 The [installation guide](INSTALL.md) lists the rights, licences and Azure Policy settings to check first. Its script makes
-the two app registrations and the four groups, and prints the values the portal asks for.
+the two app registrations and the five groups, and prints the values the portal asks for.
 
 ## Costs
 
