@@ -110,14 +110,14 @@
     },
     "connectVersion": {
       "type": "string",
-      "defaultValue": "0.89.1",
+      "defaultValue": "0.90.0",
       "metadata": {
         "description": "Set by build_template.py from release.json; not shown to the customer."
       }
     },
     "connectImage": {
       "type": "string",
-      "defaultValue": "ghcr.io/soulbit-nl/toolbelt-connect@sha256:9774f7bcb121bb9fa5c2200985f675487df940364f06c9acba390003d153fe4e",
+      "defaultValue": "ghcr.io/soulbit-nl/toolbelt-connect@sha256:611f959e828f58690d9e30653510f6a7a7f987fbadb2015bc64af6df9c9504e8",
       "metadata": {
         "description": "Set by build_template.py from release.json; not shown to the customer."
       }
